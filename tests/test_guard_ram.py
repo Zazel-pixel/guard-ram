@@ -3,7 +3,7 @@
 Nothing is read from /proc and nothing is stopped, except in StopProcesses, which starts
 and stops its own `sleep`. Run: python3 -m unittest discover -s tests -v
 """
-import importlib.util, json, subprocess, tempfile, time, unittest
+import importlib.util, json, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("rg", Path(__file__).resolve().parent.parent / "guard_ram.py")
@@ -489,6 +489,29 @@ class OneDialogPerApplication(unittest.TestCase):
         _, asks = self.passes(w, 62)
         self.assertEqual(len(asks), 1)
         self.assertIn(430, {m for v in asks[0].info["group"] for m in v.members})
+
+    def test_helper_born_late_keeps_the_application_clock(self):
+        w = self.world()
+        self.passes(w, 59)
+        w.procs[431] = proc(431, 402, "conhost.exe", "C:\\windows\\system32\\conhost.exe",
+                            env=dict(w.procs[410].env, CLAUDECODE="1"), start=9000 * HZ)
+        _, asks = self.passes(w, 2.5)
+        self.assertEqual(len(asks), 1, "a new helper does not give the application a fresh hour")
+        self.assertIn(431, {m for v in asks[0].info["group"] for m in v.members})
+
+    def test_launch_names_its_own_process(self):
+        code = "import sys; print('ready', flush=True); sys.stdin.read()"
+        child = subprocess.Popen([sys.executable, str(Path(rg.__file__)), "launch", "--reason", "x", "--",
+                                  sys.executable, "-c", code],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(), "ready")
+            p = rg.read_base(child.pid)
+            self.assertEqual(p.env.get("GUARD_RAM_LAUNCH"), p.key, "the id survives the exec")
+        finally:
+            child.stdin.close()
+            child.wait(10)
+            child.stdout.close()
 
     def test_stop_ends_the_whole_application(self):
         w = self.world()

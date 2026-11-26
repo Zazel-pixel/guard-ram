@@ -661,6 +661,10 @@ def analyse(snap, state, marks, cats, rules, heartbeats, self_pid=SELF, limits=N
     units = build_units(snap, marks, self_pid)
     for u in units.values():
         classify(u, snap, cats, rules, marks)
+    groups = ask_groups(units, snap, cats)
+    for group in groups:
+        for v in group:
+            v.info["group"] = group
     new_units, agent_used = {}, {}
     # agents first: their MCP servers inherit their use
     for u in sorted(units.values(), key=lambda u: not u.info["root_agent"]):
@@ -679,6 +683,16 @@ def analyse(snap, state, marks, cats, rules, heartbeats, self_pid=SELF, limits=N
                     # its owner asked for it again: saturation will pick it only as a last resort
                     a["restarted"] = True
                     break
+            kin = [old_units[v.key] for v in u.info.get("group", ()) if v.key in old_units]
+            if kin:
+                # a helper appearing in an application already watched (Wine starts and ends them)
+                # takes the application's clock: a fresh hour each time would mean no dialog ever
+                a["active"] = max(k.get("active", t) for k in kin) + shift
+                a["signal"] = "joined its application"
+                answered = max(k.get("answer_t", 0) for k in kin)
+                if answered:
+                    a["answer_t"] = answered + shift
+                sig = None
         else:
             a = dict(a)
             if shift:
@@ -738,9 +752,7 @@ def analyse(snap, state, marks, cats, rules, heartbeats, self_pid=SELF, limits=N
         a["state"] = u.state
         a.update(cat=u.category, prio=u.priority, pid=u.pid, cmd=u.cmd[:120])
         new_units[u.key] = a
-    for group in ask_groups(units, snap, cats):
-        for v in group:
-            v.info["group"] = group
+    for group in groups:
         # one dialog per application, and only once all of it is idle: Stop on an idle helper
         # (wineserver) would kill the window still in use
         if all(v.info.get("ask_ready") for v in group):
@@ -801,7 +813,7 @@ def ask_groups(units, snap, cats):
 def dialog_text(u, group):
     """The question for one launched application: its name, how many processes a Stop ends."""
     who = (u.agent_type or "an agent") + (f" (session {u.session[:8]})" if u.session else "")
-    name = next((v.info.get("launch_reason") for v in group if v.info.get("launch_reason")), "")
+    name = " + ".join(dict.fromkeys(v.info["launch_reason"] for v in group if v.info.get("launch_reason")))
     procs = sum(len(v.members) for v in group)
     pss = sum(v.pss for v in group)
     idle = min(v.idle_s for v in group)
@@ -832,7 +844,7 @@ def answer_targets(key, units, unit_state):
         if k in units:
             for v in units[k].info.get("group") or [units[k]]:
                 targets[v.key] = v
-    return list(targets.values())
+    return sorted(targets.values(), key=lambda v: (v.key != key, v.pid))
 
 
 def apply_answer(answer, targets, unit_state, t):

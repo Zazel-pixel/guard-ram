@@ -99,7 +99,8 @@ two passes (suspend, timer stopped) is removed from every countdown.
   of another (a wrapper whose `exec` cleared the environment, like `flatpak run` becoming
   `bwrap`, or a mark inside the tree). The dialog comes only once every unit of the group
   is idle, names the application by its `--reason`, and gives the number of processes.
-  Its answer applies to the whole group: "Stop" stops every unit, "Keep" keeps them all.
+  A unit that appears in a group already watched takes the group's clock, not a fresh
+  hour. Its answer applies to the whole group: "Stop" stops every unit, "Keep" keeps them all.
   Saturation still picks units one by one, by priority.
 
 **Saturation** is described in the README. Its two limits live in `[limits]` of
