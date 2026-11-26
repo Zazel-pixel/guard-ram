@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **One dialog per application, not one per process.** Roblox Studio started with
+  `guard-ram launch -- flatpak run org.vinegarhq.Vinegar` gave twelve dialogs after an hour
+  idle: `flatpak run` becomes a `bwrap` with an empty environment and Wine's daemons are
+  reparented, so every piece became its own unit. `launch` now names its process in
+  `GUARD_RAM_LAUNCH`; units of one launch, or a unit under another `for-user` unit, share
+  one dialog. It comes once all of them are idle, names the application (`--reason`) and
+  counts its processes, and its answer applies to all of them. Before this, Stop on an idle
+  `wineserver` could end a Studio still in use. (`OneDialogPerApplication`)
+
 - **Saturation no longer stops what was just started again.** A unit its owner started
   again less than 30 min after a stop comes after everything else. When only the agents'
   cap is exceeded, it is spared, the agents too, and the saturation event says so. Only a

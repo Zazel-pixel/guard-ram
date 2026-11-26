@@ -61,7 +61,7 @@ MARKERS = (b"CLAUDECODE=", b"CLAUDE_PID=", b"CODEX_CLI_PATH=", b"CODEX_SHELL=",
            b"CODEX_APP_TOOLS_PIPE_PATH=", b"CODEX_THREAD_ID=", b"CODEX_SANDBOX=",
            b"GUARD_RAM_CATEGORY=")
 USEFUL_ENV = ("CLAUDE_PID", "CLAUDE_CODE_SESSION_ID", "GUARD_RAM_CATEGORY", "GUARD_RAM_PRIORITY",
-              "GUARD_RAM_REASON")
+              "GUARD_RAM_REASON", "GUARD_RAM_LAUNCH")
 SHELLS = {"bash", "zsh", "fish", "sh", "dash"}
 GUI_LIBS = (b"libgtk-3", b"libgtk-4", b"libQt5Gui", b"libQt6Gui", b"libwayland-client",
             b"libX11.so", b"libSDL2", b"libglfw")
@@ -467,6 +467,17 @@ def build_units(snap, marks, self_pid=SELF):
         category = p.env.get("GUARD_RAM_CATEGORY")
         if p.key in marks or (category and (parent is None or parent.env.get("GUARD_RAM_CATEGORY") != category)):
             unit_roots.add(pid)
+    # `guard-ram launch` names its own process (pid:start) in GUARD_RAM_LAUNCH. That process may exec a
+    # program that clears the environment (`flatpak run` becomes `bwrap` with an empty one): it is
+    # found again by its key, and takes the category of what it launched.
+    launched = {}
+    for pid in tracked:
+        lid = procs[pid].env.get("GUARD_RAM_LAUNCH")
+        if lid and (lid not in launched or procs[pid].env.get("GUARD_RAM_CATEGORY")):
+            launched.setdefault(lid, procs[pid].env)
+    for pid in tracked:
+        if procs[pid].key in launched:
+            unit_roots.add(pid)
     agent_of = {}
     for pid in tracked:
         x = pid
@@ -507,6 +518,12 @@ def build_units(snap, marks, self_pid=SELF):
                    and (abs(p.start - procs[parent_agent].start) <= 180 * HZ or "mcp" in p.cmd.lower()),
         }
         u.protected = bool(set(members) & own_lineage)
+        if not p.env.get("GUARD_RAM_CATEGORY") and p.key in launched:
+            u.info["launch_env"] = launched[p.key]
+        # the name the launcher gave the application (`guard-ram launch --reason`), for the dialog
+        u.info["launch_reason"] = next((procs[m].env["GUARD_RAM_REASON"] for m in members
+                                        if procs[m].env.get("GUARD_RAM_REASON")),
+                                       (u.info.get("launch_env") or {}).get("GUARD_RAM_REASON", ""))
         units[u.key] = u
     for u in units.values():
         if u.info["root_agent"] and not u.session:
@@ -516,11 +533,12 @@ def build_units(snap, marks, self_pid=SELF):
 
 def classify(u, snap, cats, rules, marks):
     p = snap.procs[u.pid]
+    env = u.info.get("launch_env") or p.env
     m = marks.get(u.key) or {}
     if m.get("category"):
         u.category, u.reason = m["category"], m.get("reason") or "mark"
-    elif p.env.get("GUARD_RAM_CATEGORY"):
-        u.category, u.reason = p.env.get("GUARD_RAM_CATEGORY"), p.env.get("GUARD_RAM_REASON") or "guard-ram launch"
+    elif env.get("GUARD_RAM_CATEGORY"):
+        u.category, u.reason = env.get("GUARD_RAM_CATEGORY"), env.get("GUARD_RAM_REASON") or "guard-ram launch"
     elif u.info["root_agent"]:
         u.category, u.reason = "agent", "root agent"
     else:
@@ -545,7 +563,7 @@ def classify(u, snap, cats, rules, marks):
         u.reason += f" (unknown category '{u.category}', treated as task)"
         u.category = "task"
     u.priority = cats[u.category]["priority"]
-    prio = m.get("priority") or p.env.get("GUARD_RAM_PRIORITY")
+    prio = m.get("priority") or env.get("GUARD_RAM_PRIORITY")
     if prio:
         try:
             u.priority = max(1, min(5, int(prio)))
@@ -668,7 +686,7 @@ def analyse(snap, state, marks, cats, rules, heartbeats, self_pid=SELF, limits=N
                 if a.get("answer_t"):
                     a["answer_t"] += shift
                 if a.get("asked"):
-                    a["asked"] = {"t": a["asked"]["t"] + shift}
+                    a["asked"] = dict(a["asked"], t=a["asked"]["t"] + shift)
                 for k in ("used", "signal_t"):
                     if a.get(k):
                         a[k] += shift
@@ -712,14 +730,22 @@ def analyse(snap, state, marks, cats, rules, heartbeats, self_pid=SELF, limits=N
             if u.protected or a.get("asked"):
                 pass
             elif c["ask"]:
-                if t - a.get("answer_t", 0) >= ASK_AGAIN_S:
-                    decisions.append(("ask", u, "dialog to the user"))
+                # the dialog is decided per launched application, below
+                u.info["ask_ready"] = t - a.get("answer_t", 0) >= ASK_AGAIN_S
             elif stop_after is not False and u.idle_s >= idle_after + stop_after * 60:
                 decisions.append(("stop", u, f"idle for {round(u.idle_s / 60)} min "
                                              f"(thresholds {c['idle_min']} + {stop_after} min)"))
         a["state"] = u.state
         a.update(cat=u.category, prio=u.priority, pid=u.pid, cmd=u.cmd[:120])
         new_units[u.key] = a
+    for group in ask_groups(units, snap, cats):
+        for v in group:
+            v.info["group"] = group
+        # one dialog per application, and only once all of it is idle: Stop on an idle helper
+        # (wineserver) would kill the window still in use
+        if all(v.info.get("ask_ready") for v in group):
+            decisions.append(("ask", group[0], "dialog to the user" if len(group) == 1 else
+                              f"dialog to the user, for {len(group)} units of one application"))
     for key, a in old_units.items():
         if key not in units:
             events.append({"event": "gone", "unit": key, "pid": a.get("pid"), "cat": a.get("cat"),
@@ -733,6 +759,96 @@ def analyse(snap, state, marks, cats, rules, heartbeats, self_pid=SELF, limits=N
                           for p in snap.tracked},
                  "conn": {snap.procs[p].key: list(snap.procs[p].peers) for p in snap.tracked if snap.procs[p].peers}}
     return units, decisions, events, new_state
+
+
+def ask_groups(units, snap, cats):
+    """Units that ask before a stop, gathered by launched application, leader first: one dialog,
+    one answer for each group. Two units belong together when they carry the same launch id
+    (GUARD_RAM_LAUNCH, inherited by reparented daemons such as wineserver), or when the root of one
+    is the child of a member of the other (a wrapper whose exec cleared the environment, a mark
+    inside the tree). Never across an agent or a unit that does not ask."""
+    cand = {k: u for k, u in units.items() if cats[u.category]["ask"] and not u.info["root_agent"]}
+    parent = {k: k for k in cand}
+
+    def find(k):
+        while parent[k] != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+
+    def union(a, b):
+        parent[find(b)] = find(a)
+
+    owner, by_launch = {}, {}
+    for k, u in cand.items():
+        for m in u.members:
+            owner[m] = k
+            p = snap.procs[m]
+            # its own key too: the launch root is named by it, even with an empty environment
+            for lid in {p.env.get("GUARD_RAM_LAUNCH"), p.key} - {None, ""}:
+                union(by_launch.setdefault(lid, k), k)
+    for k, u in cand.items():
+        o = owner.get(snap.procs[u.pid].ppid)
+        if o is not None and o != k:
+            union(o, k)
+    groups = {}
+    for k, u in cand.items():
+        groups.setdefault(find(k), []).append(u)
+    order = lambda u: (snap.procs[u.pid].start, u.pid)
+    return [sorted(g, key=order) for g in sorted(groups.values(), key=lambda g: min(map(order, g)))]
+
+
+def dialog_text(u, group):
+    """The question for one launched application: its name, how many processes a Stop ends."""
+    who = (u.agent_type or "an agent") + (f" (session {u.session[:8]})" if u.session else "")
+    name = next((v.info.get("launch_reason") for v in group if v.info.get("launch_reason")), "")
+    procs = sum(len(v.members) for v in group)
+    pss = sum(v.pss for v in group)
+    idle = min(v.idle_s for v in group)
+    if procs == 1 and not name:
+        return (f"{u.cmd[:160]}\n\npid {u.pid}, {u.pss} MB, started by {who}\n"
+                f"directory: {u.cwd or '?'}\n"
+                f"idle for {round(idle / 60)} min ({u.reason}).\n\nStop it?")
+    return (f"{name or u.cmd[:160]}\n\n{procs} process{'es' if procs > 1 else ''}, {pss} MB, "
+            f"started by {who}\nmain process: pid {u.pid}, {u.cmd[:120]}\n"
+            f"directory: {u.cwd or '?'}\n"
+            f"idle for {round(idle / 60)} min.\n\n"
+            + (f"Stop it, all {procs} processes?" if procs > 1 else "Stop it?"))
+
+
+def mark_asked(unit_state, u, t):
+    """A dialog is open for u's whole group: no second one, and its answer will reach all of it."""
+    for v in u.info.get("group") or [u]:
+        unit_state[v.key]["asked"] = {"t": t, "group": u.key}
+
+
+def answer_targets(key, units, unit_state):
+    """What a dialog's answer applies to: the units asked in that dialog, and what is grouped with
+    them now (a helper that appeared since). Survives the exit of the unit the dialog was about."""
+    keys = {k for k, a in unit_state.items() if (a.get("asked") or {}).get("group") == key}
+    keys.add(key)
+    targets = {}
+    for k in keys:
+        if k in units:
+            for v in units[k].info.get("group") or [units[k]]:
+                targets[v.key] = v
+    return list(targets.values())
+
+
+def apply_answer(answer, targets, unit_state, t):
+    """Stop: one stop decision per unit (each is journaled and watched for restarts). Keep, or no
+    answer: nobody in the group is asked again before an hour; a dialog not shown: in 5 min."""
+    decisions = []
+    for v in targets:
+        a = unit_state[v.key]
+        a.pop("asked", None)
+        if answer == "stop":
+            decisions.append(("stop", v, "the user accepted the stop (dialog)"))
+        elif answer == "error":
+            a["answer_t"] = t - ASK_AGAIN_S + 300
+        else:
+            a["answer_t"] = t
+    return decisions
 
 
 def agents_total(snap, units):
@@ -888,10 +1004,7 @@ def user_idle_s():
 
 def ask_user(u):
     ANSWERS.mkdir(parents=True, exist_ok=True)
-    who = (u.agent_type or "an agent") + (f" (session {u.session[:8]})" if u.session else "")
-    text = (f"{u.cmd[:160]}\n\npid {u.pid}, {u.pss} MB, started by {who}\n"
-            f"directory: {u.cwd or '?'}\n"
-            f"idle for {round(u.idle_s / 60)} min ({u.reason}).\n\nStop it?")
+    text = dialog_text(u, u.info.get("group") or [u])
     subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_ask", u.key, text],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True)
@@ -998,19 +1111,13 @@ def run_pass(dry_run=False):
         new["pss"] = {k: v for k, v in pss_cache.items() if int(k.split(":")[0]) in snap.procs}
         answers = read_answers()
         for key, (ans, path) in answers.items():
-            u = units.get(key)
             if dry_run:
                 continue
-            if u is not None:
-                events.append(event("answer", u, answer=ans.get("answer")))
-                new["units"][key].pop("asked", None)
-                if ans.get("answer") == "stop":
-                    decisions.append(("stop", u, "the user accepted the stop (dialog)"))
-                elif ans.get("answer") == "error":
-                    # the dialog was not shown: try again in 5 min
-                    new["units"][key]["answer_t"] = snap.t - ASK_AGAIN_S + 300
-                else:
-                    new["units"][key]["answer_t"] = snap.t
+            targets = answer_targets(key, units, new["units"])
+            if targets:
+                events.append(event("answer", targets[0], answer=ans.get("answer"), units=len(targets),
+                                    processes=sum(len(v.members) for v in targets)))
+                decisions += apply_answer(ans.get("answer"), targets, new["units"], snap.t)
             os.unlink(path)
         if dry_run:
             return snap, units, decisions, limits
@@ -1021,8 +1128,10 @@ def run_pass(dry_run=False):
                 if user_idle_s() >= AFK_S:
                     continue
                 ask_user(u)
-                new["units"][u.key]["asked"] = {"t": snap.t}
-                events.append(event("ask", u, reason=f"idle for {round(u.idle_s / 60)} min"))
+                mark_asked(new["units"], u, snap.t)
+                group = u.info.get("group") or [u]
+                events.append(event("ask", u, reason=f"idle for {round(u.idle_s / 60)} min", units=len(group),
+                                    processes=sum(len(v.members) for v in group)))
             elif d[0] == "stop" and u.key not in seen:
                 seen.add(u.key)
                 group = [u]
@@ -1170,6 +1279,13 @@ def cmd_launch(a):
     if not cmd:
         sys.exit("usage: guard-ram launch --category for-user [--priority N] [--reason R] -- command ...")
     env = dict(os.environ, GUARD_RAM_CATEGORY=a.category)
+    # names this process (pid:start, kept across exec): what it starts, even reparented, is one
+    # application with one dialog
+    try:
+        stat = open("/proc/self/stat").read()
+        env["GUARD_RAM_LAUNCH"] = f"{os.getpid()}:{stat[stat.rindex(')') + 2:].split()[19]}"
+    except (OSError, ValueError, IndexError):
+        env["GUARD_RAM_LAUNCH"] = f"{os.getpid()}:{time.time_ns()}"
     if a.priority:
         env["GUARD_RAM_PRIORITY"] = str(a.priority)
     if a.reason:

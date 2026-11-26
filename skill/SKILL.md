@@ -40,6 +40,8 @@ editor, a game, a graphical tool):
 guard-ram launch --category for-user --reason "demo server of the project" -- npm run dev
 ```
 
+Everything the command starts, even daemons that detach (Wine, flatpak), gets one dialog
+named after `--reason`: no need to mark its helpers one by one.
 Already running: `guard-ram mark <pid> --category for-user --reason "..."`.
 A specific priority: `--priority 1..5`. Remove a mark: `--category none`.
 
