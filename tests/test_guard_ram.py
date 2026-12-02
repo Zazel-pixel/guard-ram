@@ -3,7 +3,7 @@
 Nothing is read from /proc and nothing is stopped, except in StopProcesses, which starts
 and stops its own `sleep`. Run: python3 -m unittest discover -s tests -v
 """
-import importlib.util, json, subprocess, tempfile, time, unittest
+import importlib.util, json, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("rg", Path(__file__).resolve().parent.parent / "guard_ram.py")
@@ -406,6 +406,150 @@ class Inactivity(unittest.TestCase):
         self.assertTrue(any(e["event"] == "gone" and e["pid"] == 102 for e in e1))
 
 
+def vinegar(launch_root=401):
+    """Roblox Studio under Vinegar, as seen on 2026-11-26: `guard-ram launch` execs `flatpak run`,
+    which becomes a `bwrap` with an empty environment; the program inside gets the variables back;
+    Wine's daemons are reparented to the sandbox's init, one of them out to systemd. Twelve units
+    before the fix, so twelve dialogs."""
+    s0 = 5000 * HZ
+    lid = f"{launch_root}:{s0 + 1}"
+    env = {"CLAUDECODE": "1", "CLAUDE_PID": "100", "GUARD_RAM_CATEGORY": "for-user",
+           "GUARD_RAM_REASON": "Roblox Studio (Vinegar)", "GUARD_RAM_LAUNCH": lid}
+    return [
+        proc(400, 100, "bash", "/bin/bash -c guard-ram launch -- flatpak run org.vinegarhq.Vinegar",
+             env={"CLAUDECODE": "1", "CLAUDE_PID": "100"}, start=s0),
+        proc(401, 400, "bwrap", "bwrap --args 77 -- vinegar", start=s0 + 1, pss=0),
+        proc(402, 401, "bwrap", "bwrap --args 77 -- vinegar", start=s0 + 2, pss=0),
+        proc(403, 402, "vinegar", "vinegar", env=env, start=s0 + 3, pss=1200, gui=True),
+        proc(404, 401, "bwrap", "bwrap --args 77 -- xdg-dbus-proxy --args=79", env=env, start=s0 + 2, pss=0),
+        proc(405, 404, "xdg-dbus-proxy", "xdg-dbus-proxy --args=79", env=env, start=s0 + 3, pss=2),
+        proc(410, 402, "wineserver", "wineserver --", env=env, start=s0 + 10, pss=7),
+        proc(411, 402, "services.exe", "C:\\windows\\system32\\services.exe", env=env, start=s0 + 11, pss=8),
+        proc(412, 411, "winedevice.exe", "C:\\windows\\system32\\winedevice.exe", env=env, start=s0 + 12),
+        proc(413, 402, "explorer.exe", "C:\\windows\\system32\\explorer.exe /desktop", env=env,
+             start=s0 + 13, pss=54),
+        proc(414, 402, "RobloxStudioBeta", "Z:\\RobloxStudioBeta.exe", env=env, start=s0 + 14, pss=900, gui=True),
+        proc(420, 1, "rpcss.exe", "C:\\windows\\system32\\rpcss.exe", env=env, start=s0 + 15, pss=7),
+    ]
+
+
+VINEGAR_PIDS = {400 + i for i in (1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 20)}
+
+
+class OneDialogPerApplication(unittest.TestCase):
+    """A for-user application made of N processes gives one dialog, not N."""
+
+    def world(self, extra=()):
+        w = World(session() + vinegar() + list(extra))
+        w.run_pass()
+        # the agent marked the sandbox's init by hand, as on 2026-11-26
+        w.marks[w.procs[402].key] = {"category": "for-user", "reason": "enveloppe de Roblox Studio"}
+        return w
+
+    def passes(self, w, minutes, work=None, answer=None):
+        """Like World.wait, but plays run_pass's part: a dialog marks its whole group as asked."""
+        asks = []
+        for _ in range(int(minutes * 4)):
+            if work:
+                work(w)
+            u, d, _ = w.run_pass()
+            for x in d:
+                if x[0] == "ask":
+                    asks.append(x[1])
+                    rg.mark_asked(w.state["units"], x[1], w.t)
+        return u, asks
+
+    def test_twelve_processes_one_dialog(self):
+        w = self.world()
+        u, asks = self.passes(w, 62)
+        self.assertGreater(len({v.key for v in u.values() if v.pid in VINEGAR_PIDS}), 3,
+                           "still several units: the grouping is what this tests")
+        self.assertEqual(len(asks), 1, [a.cmd for a in asks])
+        leader = asks[0]
+        self.assertEqual(leader.pid, 401, "the dialog is about the launch root")
+        self.assertEqual(leader.category, "for-user", "the launch root keeps its category after exec")
+        covered = {m for v in leader.info["group"] for m in v.members}
+        self.assertEqual(covered, VINEGAR_PIDS)
+        text = rg.dialog_text(leader, leader.info["group"])
+        self.assertTrue(text.startswith("Roblox Studio (Vinegar)"), text)
+        self.assertIn(f"{len(VINEGAR_PIDS)} processes", text)
+        self.assertNotIn(400, covered, "the agent's shell is not part of the application")
+
+    def test_one_part_in_use_no_dialog(self):
+        def studio_works(w):
+            w.procs[414].cpu += 8 * HZ  # 50 % of a core over 15 s
+        _, asks = self.passes(self.world(), 62, work=studio_works)
+        self.assertEqual(asks, [], "an idle wineserver must not ask while the studio is in use")
+
+    def test_late_helper_no_second_dialog(self):
+        w = self.world()
+        self.passes(w, 1)
+        w.procs[430] = proc(430, 402, "plugplay.exe", "C:\\windows\\system32\\plugplay.exe",
+                            env=dict(w.procs[410].env, CLAUDECODE="1"), start=6000 * HZ)
+        _, asks = self.passes(w, 62)
+        self.assertEqual(len(asks), 1)
+        self.assertIn(430, {m for v in asks[0].info["group"] for m in v.members})
+
+    def test_helper_born_late_keeps_the_application_clock(self):
+        w = self.world()
+        self.passes(w, 59)
+        w.procs[431] = proc(431, 402, "conhost.exe", "C:\\windows\\system32\\conhost.exe",
+                            env=dict(w.procs[410].env, CLAUDECODE="1"), start=9000 * HZ)
+        _, asks = self.passes(w, 2.5)
+        self.assertEqual(len(asks), 1, "a new helper does not give the application a fresh hour")
+        self.assertIn(431, {m for v in asks[0].info["group"] for m in v.members})
+
+    def test_launch_names_its_own_process(self):
+        code = "import sys; print('ready', flush=True); sys.stdin.read()"
+        child = subprocess.Popen([sys.executable, str(Path(rg.__file__)), "launch", "--reason", "x", "--",
+                                  sys.executable, "-c", code],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(), "ready")
+            p = rg.read_base(child.pid)
+            self.assertEqual(p.env.get("GUARD_RAM_LAUNCH"), p.key, "the id survives the exec")
+        finally:
+            child.stdin.close()
+            child.wait(10)
+            child.stdout.close()
+
+    def test_stop_ends_the_whole_application(self):
+        w = self.world()
+        u, asks = self.passes(w, 62)
+        units = {v.key: v for v in u.values()}
+        targets = rg.answer_targets(asks[0].key, units, w.state["units"])
+        stops = rg.apply_answer("stop", targets, w.state["units"], w.t)
+        self.assertEqual({m for d in stops for m in d[1].members}, VINEGAR_PIDS)
+        self.assertTrue(all(d[0] == "stop" for d in stops))
+
+    def test_answer_survives_the_leader_exiting(self):
+        w = self.world()
+        _, asks = self.passes(w, 62)
+        del w.procs[401]  # the launch root exits while the dialog is open; 402, untracked, goes with it
+        u, more = self.passes(w, 0.25)
+        self.assertEqual(more, [], "the dialog is still open")
+        targets = rg.answer_targets(asks[0].key, {v.key: v for v in u.values()}, w.state["units"])
+        self.assertEqual({m for v in targets for m in v.members}, VINEGAR_PIDS - {401, 402})
+
+    def test_keep_keeps_all_for_an_hour(self):
+        w = self.world()
+        u, asks = self.passes(w, 62)
+        units = {v.key: v for v in u.values()}
+        self.assertEqual(rg.apply_answer("keep", rg.answer_targets(asks[0].key, units, w.state["units"]),
+                                         w.state["units"], w.t), [])
+        _, asks = self.passes(w, 59)
+        self.assertEqual(asks, [], "Keep holds for every process of the application")
+        _, asks = self.passes(w, 2)
+        self.assertEqual(len(asks), 1)
+
+    def test_two_launches_two_dialogs(self):
+        other = proc(500, 100, "node", "node preview.js", start=7000 * HZ,
+                     env={"CLAUDECODE": "1", "CLAUDE_PID": "100", "GUARD_RAM_CATEGORY": "for-user",
+                          "GUARD_RAM_REASON": "preview", "GUARD_RAM_LAUNCH": f"500:{7000 * HZ}"})
+        _, asks = self.passes(self.world([other]), 62)
+        self.assertEqual(sorted(a.pid for a in asks), [401, 500])
+
+
 class Trace(unittest.TestCase):
     def test_stop_then_restart_flagged(self):
         w = World(session())
@@ -590,6 +734,44 @@ class Saturation(unittest.TestCase):
         _, d, _ = w.run_pass()
         stops = [x[1].pid for x in d if x[0] == "stop"]
         self.assertEqual(stops[-1], 100)
+
+
+class FreshPss(unittest.TestCase):
+    """The full PSS re-read (about 0.3 s for 140 processes) runs only where a saturation can act."""
+
+    def check(self, w):
+        units, _, events = w.run_pass()
+        roots, detached, tracked, children, by_cgroup = rg.scope(w.procs, w.cgroups.get)
+        snap = rg.Snapshot(w.procs, tracked, roots, detached, children, w.mem_total, w.mem_available, w.t,
+                           by_cgroup)
+        saturated = any(e["event"] == "saturation" for e in events)
+        return rg.needs_fresh_pss(snap, units, w.limits), saturated
+
+    def test_no_reread_between_85_and_90_percent(self):
+        """Seen on a real machine: memory around 85 %, agents at 14 GB of 20, a 0.36 s re-read
+        every other pass that could not change a decision."""
+        fresh, saturated = self.check(World(session(), mem_total=64000, mem_available=8000))  # 87.5 %
+        self.assertFalse(saturated)
+        self.assertFalse(fresh)
+
+    def test_reread_from_the_system_threshold(self):
+        fresh, saturated = self.check(World(session(), mem_total=64000, mem_available=6400))  # 90 %
+        self.assertTrue(saturated)
+        self.assertTrue(fresh)
+
+    def test_reread_near_the_agents_cap(self):
+        procs = session() + [proc(104, 100, "node", "node big.js", env={"CLAUDECODE": "1"}, pss=17000)]
+        fresh, saturated = self.check(World(procs))  # system at 37 %, agents at 85 % of the cap
+        self.assertFalse(saturated)
+        self.assertTrue(fresh, "a stale total must not hide a crossing of the cap")
+
+    def test_every_saturation_decides_on_fresh_pss(self):
+        for available in (40000, 9600, 8000, 6500, 6400, 3000):
+            for big in (1000, 16000, 17000, 21000, 30000):
+                procs = session() + [proc(104, 100, "node", "node big.js", env={"CLAUDECODE": "1"}, pss=big)]
+                fresh, saturated = self.check(World(procs, mem_total=64000, mem_available=available))
+                if saturated:
+                    self.assertTrue(fresh, f"saturation on cached PSS (available {available}, node {big})")
 
 
 class StopProcesses(unittest.TestCase):

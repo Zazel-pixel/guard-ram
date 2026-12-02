@@ -93,6 +93,15 @@ two passes (suspend, timer stopped) is removed from every countdown.
   No dialog while the user has been away from the keyboard for 5 minutes. "Keep" or no
   answer: asked again an hour later. A dialog that closes within 2 seconds was not shown
   and is retried in 5 minutes.
+- **One dialog per application.** The `for-user` units of one application form a group:
+  the same `GUARD_RAM_LAUNCH` (set by `launch` to its own `pid:start`, inherited by
+  reparented daemons such as `wineserver`), or a unit root that is the child of a member
+  of another (a wrapper whose `exec` cleared the environment, like `flatpak run` becoming
+  `bwrap`, or a mark inside the tree). The dialog comes only once every unit of the group
+  is idle, names the application by its `--reason`, and gives the number of processes.
+  A unit that appears in a group already watched takes the group's clock, not a fresh
+  hour. Its answer applies to the whole group: "Stop" stops every unit, "Keep" keeps them all.
+  Saturation still picks units one by one, by priority.
 
 **Saturation** is described in the README. Its two limits live in `[limits]` of
 `rules.toml` and of the local rules: `agents_mb` (the agents' cap, 0 or absent for a
