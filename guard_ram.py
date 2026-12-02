@@ -870,6 +870,16 @@ def agents_total(snap, units):
     return sum(snap.procs[p].pss for p in snap.tracked if p not in for_user)
 
 
+def needs_fresh_pss(snap, units, limits):
+    """Whether the pass must re-read every PSS before deciding (about 0.3 s for 140 processes).
+    The agents' total comes from cached PSS (up to a minute old, RSS within 10 %): re-read from
+    85 % of the cap so that a stale total cannot hide a crossing. System memory comes from
+    /proc/meminfo, fresh on every pass: re-read only once its threshold is reached, the first
+    point where a saturation can stop something. Below it, the re-read changes no decision."""
+    pct = 100 * (snap.mem_total - snap.mem_available) / snap.mem_total
+    return agents_total(snap, units) >= 0.85 * limits["agents_mb"] or pct >= limits["system_pct"]
+
+
 def saturation(snap, units, decisions, events, heartbeats, limits):
     cap, threshold = limits["agents_mb"], limits["system_pct"]
     total = agents_total(snap, units)
@@ -1110,9 +1120,8 @@ def run_pass(dry_run=False):
         heartbeats = agent_heartbeats()
         limits = load_limits(snap.mem_total, warn=warnings.append)
         units, decisions, events, new = analyse(snap, state, marks, cats, rules, heartbeats, limits=limits)
-        # near a threshold, decide only on fresh PSS: re-read, then analyse again
-        pct = 100 * (snap.mem_total - snap.mem_available) / snap.mem_total
-        if agents_total(snap, units) >= 0.85 * limits["agents_mb"] or pct >= limits["system_pct"] - 5:
+        # when a saturation can stop something, decide only on fresh PSS: re-read, then analyse again
+        if needs_fresh_pss(snap, units, limits):
             for pid in snap.tracked:
                 pr = snap.procs[pid]
                 pr.pss = read_pss(pr)

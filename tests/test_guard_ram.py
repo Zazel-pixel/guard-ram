@@ -736,6 +736,44 @@ class Saturation(unittest.TestCase):
         self.assertEqual(stops[-1], 100)
 
 
+class FreshPss(unittest.TestCase):
+    """The full PSS re-read (about 0.3 s for 140 processes) runs only where a saturation can act."""
+
+    def check(self, w):
+        units, _, events = w.run_pass()
+        roots, detached, tracked, children, by_cgroup = rg.scope(w.procs, w.cgroups.get)
+        snap = rg.Snapshot(w.procs, tracked, roots, detached, children, w.mem_total, w.mem_available, w.t,
+                           by_cgroup)
+        saturated = any(e["event"] == "saturation" for e in events)
+        return rg.needs_fresh_pss(snap, units, w.limits), saturated
+
+    def test_no_reread_between_85_and_90_percent(self):
+        """Seen on a real machine: memory around 85 %, agents at 14 GB of 20, a 0.36 s re-read
+        every other pass that could not change a decision."""
+        fresh, saturated = self.check(World(session(), mem_total=64000, mem_available=8000))  # 87.5 %
+        self.assertFalse(saturated)
+        self.assertFalse(fresh)
+
+    def test_reread_from_the_system_threshold(self):
+        fresh, saturated = self.check(World(session(), mem_total=64000, mem_available=6400))  # 90 %
+        self.assertTrue(saturated)
+        self.assertTrue(fresh)
+
+    def test_reread_near_the_agents_cap(self):
+        procs = session() + [proc(104, 100, "node", "node big.js", env={"CLAUDECODE": "1"}, pss=17000)]
+        fresh, saturated = self.check(World(procs))  # system at 37 %, agents at 85 % of the cap
+        self.assertFalse(saturated)
+        self.assertTrue(fresh, "a stale total must not hide a crossing of the cap")
+
+    def test_every_saturation_decides_on_fresh_pss(self):
+        for available in (40000, 9600, 8000, 6500, 6400, 3000):
+            for big in (1000, 16000, 17000, 21000, 30000):
+                procs = session() + [proc(104, 100, "node", "node big.js", env={"CLAUDECODE": "1"}, pss=big)]
+                fresh, saturated = self.check(World(procs, mem_total=64000, mem_available=available))
+                if saturated:
+                    self.assertTrue(fresh, f"saturation on cached PSS (available {available}, node {big})")
+
+
 class StopProcesses(unittest.TestCase):
     def test_stop_a_real_process_through_pidfd(self):
         child = subprocess.Popen(["sleep", "300"])

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Full PSS re-read only where a saturation can act.** It ran from 5 points under the
+  system threshold, where no saturation can stop anything: system memory comes from
+  `/proc/meminfo`, fresh on every pass. With memory around 85 %, one workstation paid
+  0.48 s of CPU per pass instead of 0.10 s for no decision. The re-read now starts at the
+  system threshold itself, and still from 85 % of the agents' cap (their total comes from
+  cached PSS). Tests: `FreshPss`.
 - **One dialog per application, not one per process.** Roblox Studio started with
   `guard-ram launch -- flatpak run org.vinegarhq.Vinegar` gave twelve dialogs after an hour
   idle: `flatpak run` becomes a `bwrap` with an empty environment and Wine's daemons are
